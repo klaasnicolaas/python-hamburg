@@ -41,8 +41,8 @@ async def test_park_and_rides(
 ) -> None:
     """Test park and ride spaces function."""
     aresponses.add(
-        "api.hamburg.de",
-        "/datasets/v1/p_und_r/collections/p_und_r/items",
+        "geodienste.hamburg.de",
+        "/HH_WFS_P_und_R",
         "GET",
         aresponses.Response(
             status=200,

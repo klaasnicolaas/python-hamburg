@@ -4,6 +4,7 @@ from datetime import UTC
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from aresponses import ResponsesMockServer
 
 from hamburg import Collection, DisabledParking, UDPHamburg
 from hamburg.exceptions import UDPHamburgError
@@ -38,25 +39,69 @@ def page(*identifiers: object, total: int = 2) -> dict:
     }
 
 
+async def test_wfs_collection(
+    aresponses: ResponsesMockServer, hamburg_client: UDPHamburg
+) -> None:
+    """WFS GeoJSON has no count. Verify it against the separate hits response."""
+    for content_type, body in (
+        ("application/gml+xml", '<FeatureCollection numberMatched="1"/>'),
+        (
+            "application/geo+json",
+            '{"type":"FeatureCollection","features":[{"id":"DE.HH.UP_P_UND_R_123","geometry":{"coordinates":[10,53.6]},"properties":{"name":"Volksdorf"}}]}',
+        ),
+    ):
+        aresponses.add(
+            "geodienste.hamburg.de",
+            "/HH_WFS_P_und_R",
+            "GET",
+            aresponses.Response(
+                status=200, headers={"Content-Type": content_type}, text=body
+            ),
+        )
+    result = await hamburg_client.park_and_ride_collection()
+    assert result.complete
+    assert result.total_count == result.pages_fetched == 1
+    assert result.records[0].spot_id == "DE.HH.UP_P_UND_R_123"
+
+
+@pytest.mark.parametrize("count", ["unknown", "0", "10001"])
+async def test_invalid_hits(
+    aresponses: ResponsesMockServer, hamburg_client: UDPHamburg, count: str
+) -> None:
+    """An unverified or excessive total never permits a download."""
+    aresponses.add(
+        "geodienste.hamburg.de",
+        "/HH_WFS_P_und_R",
+        "GET",
+        aresponses.Response(
+            status=200, text=f'<FeatureCollection numberMatched="{count}"/>'
+        ),
+    )
+    with pytest.raises(UDPHamburgError, match="source count"):
+        await hamburg_client.park_and_ride_collection()
+
+
 @pytest.mark.parametrize(
-    "method", ["park_and_ride_collection", "disabled_parking_collection"]
+    "data", [page(1), page(1, 1), page(None, 2), {}, page(1, 2, 3)]
 )
-async def test_collects_all_pages_with_original_ids(method: str) -> None:
+async def test_invalid_wfs_features(data: dict, hamburg_client: UDPHamburg) -> None:
+    """Reject truncated, excessive and ambiguous responses."""
+    with (
+        patch.object(UDPHamburg, "_request", AsyncMock(side_effect=[2, data])),
+        pytest.raises(UDPHamburgError),
+    ):
+        await hamburg_client.park_and_ride_collection(max_records=2)
+
+
+async def test_collects_all_pages_with_original_ids() -> None:
     """A short first page must not be treated as a complete selection."""
     async with UDPHamburg() as client:
         with patch.object(
             UDPHamburg, "_request", AsyncMock(side_effect=[page(1), page(2)])
         ) as request:
-            result = await getattr(client, method)()
-    expected_type = (
-        ParkAndRide if method == "park_and_ride_collection" else DisabledParking
-    )
-    assert all(isinstance(record, expected_type) for record in result.records)
-    expected_uri = (
-        "p_und_r/collections/p_und_r/items"
-        if method == "park_and_ride_collection"
-        else "behindertenstellplaetze/collections/behindertenstellplaetze/items"
-    )
+            result = await client.disabled_parking_collection()
+    assert all(isinstance(record, DisabledParking) for record in result.records)
+    expected_uri = "behindertenstellplaetze/collections/behindertenstellplaetze/items"
     assert request.await_args_list[0].args == (expected_uri,)
     assert isinstance(result, Collection)
     assert [record.spot_id for record in result.records] == ["1", "2"]
@@ -79,32 +124,24 @@ async def test_collects_all_pages_with_original_ids(method: str) -> None:
         [{"features": [feature()], "numberMatched": 1, "numberReturned": 0}],
     ],
 )
-@pytest.mark.parametrize(
-    "method", ["park_and_ride_collection", "disabled_parking_collection"]
-)
-async def test_rejects_invalid_or_incomplete_collections(
-    pages: list[dict], method: str
-) -> None:
+async def test_rejects_invalid_or_incomplete_collections(pages: list[dict]) -> None:
     """No duplicate, missing, changing or partial result is declared complete."""
     async with UDPHamburg() as client:
         with (
             patch.object(UDPHamburg, "_request", AsyncMock(side_effect=pages)),
             pytest.raises(UDPHamburgError),
         ):
-            await getattr(client, method)()
+            await client.disabled_parking_collection()
 
 
-@pytest.mark.parametrize(
-    "method", ["park_and_ride_collection", "disabled_parking_collection"]
-)
-async def test_ceiling_rejects_instead_of_truncating(method: str) -> None:
+async def test_ceiling_rejects_instead_of_truncating() -> None:
     """A bounded request cannot silently hide additional facilities."""
     async with UDPHamburg() as client:
         with (
             patch.object(UDPHamburg, "_request", AsyncMock(return_value=page(1))),
             pytest.raises(UDPHamburgError),
         ):
-            await getattr(client, method)(max_records=1)
+            await client.disabled_parking_collection(max_records=1)
 
 
 @pytest.mark.parametrize("ceiling", [0, -1, True])
