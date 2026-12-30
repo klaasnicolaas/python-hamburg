@@ -26,9 +26,11 @@ A python package with which you can retrieve data from the Urban Data Platform o
 
 ## Complete source collections
 
-`await client.park_and_ride_collection(max_records=10000)` returns `Collection[ParkAndRide]` with `records`, `total_count`, `pages_fetched` and `complete`. The generic `Collection[T]` model is shared by source record types; the method selects the P+R dataset. Retrieval checks `numberMatched`, `numberReturned` and original IDs across offset pages; changing counts, duplicates, incomplete pages and exceeded safety ceilings raise rather than return a partial collection. No dataset-wide transactional revision is available.
+Both P+R methods use the Hamburg API first. Only HTTP 503 triggers the [municipal WFS][wfs] for that call. The next call tries the API again.
 
-`await client.disabled_parking_collection(max_records=10000)` returns `Collection[DisabledParking]` for the complete disabled-parking dataset. The disabled-parking method uses the current official `behindertenstellplaetze` collection ID, also used by `disabled_parkings()`. Both methods use the same bounded pagination and count/ID validation; the existing limited list methods remain available.
+`await client.park_and_ride_collection(max_records=10000)` verifies counts and IDs across API pages. On fallback it discards partial pages and checks a single WGS84 GeoJSON download against the WFS feature count. Treat IDs as opaque. WFS returns full feature IDs and IDs can change between updates.
+
+`await client.disabled_parking_collection(max_records=10000)` returns `Collection[DisabledParking]` for the complete disabled-parking dataset. The disabled-parking method uses the current official `behindertenstellplaetze` collection ID, also used by `disabled_parkings()`. It verifies counts and IDs across pages. Both limited list methods remain available.
 
 Source counts and measurement dates can be absent. P+R timestamps use Berlin seasonal time; ambiguous/nonexistent local times at DST transitions remain unknown. The package does not infer an observation time from the request time or promise that every site's reading is current.
 
@@ -43,7 +45,7 @@ pip install hamburg
 You can read the following datasets with this package:
 
 - [Disabled parking spaces / Behindertenstellplätze][disabled_parking] (901)
-- [Park and rides occupancy / Park + Ride Anlagen][park_and_ride] (33)
+- [Park and rides occupancy / Park + Ride Anlagen][park_and_ride]
 - [Garages occupancy / Parkhäuser][garages] (45 live data / 124 total)
 
 There are a number of parameters you can set to retrieve the data:
@@ -164,14 +166,6 @@ You need at least:
 - Python 3.13+
 - [uv][uv-install]
 
-### Complete source collections
-
-`await client.park_and_ride_collection(max_records=10000)` returns `Collection[ParkAndRide]` with `records`, `total_count`, `pages_fetched` and `complete`. The generic `Collection[T]` model is shared by source record types; the method selects the P+R dataset. Retrieval checks `numberMatched`, `numberReturned` and original IDs across offset pages; changing counts, duplicates, incomplete pages and exceeded safety ceilings raise rather than return a partial collection. No dataset-wide transactional revision is available.
-
-`await client.disabled_parking_collection(max_records=10000)` returns `Collection[DisabledParking]` for the complete disabled-parking dataset. The disabled-parking method uses the current official `behindertenstellplaetze` collection ID, also used by `disabled_parkings()`. Both methods use the same bounded pagination and count/ID validation; the existing limited list methods remain available.
-
-Source counts and measurement dates can be absent. P+R timestamps use Berlin seasonal time; ambiguous/nonexistent local times at DST transitions remain unknown. The package does not infer an observation time from the request time or promise that every site's reading is current.
-
 ## Installation
 
 Install all packages, including all development requirements:
@@ -240,6 +234,7 @@ SOFTWARE.
 
 [disabled_parking]: https://api.hamburg.de/datasets/v1/behindertenstellplaetze
 [park_and_ride]: https://api.hamburg.de/datasets/v1/p_und_r
+[wfs]: https://geodienste.hamburg.de/HH_WFS_P_und_R?SERVICE=WFS&REQUEST=GetCapabilities
 [garages]: https://api.hamburg.de/datasets/v1/parkhaeuser
 
 <!-- MARKDOWN LINKS & IMAGES -->

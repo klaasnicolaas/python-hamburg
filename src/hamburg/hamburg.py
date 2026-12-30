@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import socket
 from dataclasses import dataclass
+from http import HTTPStatus
 from importlib import metadata
 from typing import TYPE_CHECKING, Any, Self
 
-from aiohttp import ClientError, ClientSession
+from aiohttp import ClientError, ClientResponseError, ClientSession
 from aiohttp.hdrs import METH_GET
+from defusedxml import ElementTree
 from yarl import URL
 
 from .exceptions import UDPHamburgConnectionError, UDPHamburgError
@@ -19,6 +21,17 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 VERSION = metadata.version("hamburg")
+PR_URL = "https://geodienste.hamburg.de/HH_WFS_P_und_R"
+PR_QUERY = {
+    "service": "WFS",
+    "version": "2.0.0",
+    "request": "GetFeature",
+    "typeNames": "de.hh.up:p_und_r",
+}
+
+
+class _ServiceUnavailableError(UDPHamburgConnectionError):
+    """The service returned HTTP 503."""
 
 
 @dataclass
@@ -63,8 +76,11 @@ class UDPHamburg:
             path="/datasets/v1/",
         ).join(URL(uri))
 
+        hits = (
+            uri == PR_URL and params is not None and params.get("resultType") == "hits"
+        )
         headers = {
-            "Accept": "application/geo+json",
+            "Accept": "application/gml+xml" if hits else "application/geo+json",
             "User-Agent": f"PythonUDPHamburg/{VERSION}",
         }
 
@@ -89,9 +105,20 @@ class UDPHamburg:
             ) from exception
         except (ClientError, socket.gaierror) as exception:
             msg = "Error occurred while communicating with Urban Data Platform API."
-            raise UDPHamburgConnectionError(
-                msg,
-            ) from exception
+            if (
+                isinstance(exception, ClientResponseError)
+                and exception.status == HTTPStatus.SERVICE_UNAVAILABLE
+            ):
+                raise _ServiceUnavailableError(msg) from exception
+            raise UDPHamburgConnectionError(msg) from exception
+
+        if hits:
+            try:
+                root = ElementTree.fromstring(await response.read(), forbid_dtd=True)
+                return int(root.attrib["numberMatched"])
+            except (ElementTree.ParseError, KeyError, ValueError) as error:
+                msg = "Invalid P+R source count"
+                raise UDPHamburgError(msg) from error
 
         content_type = response.headers.get("Content-Type", "")
         if "application/geo+json" not in content_type:
@@ -140,26 +167,56 @@ class UDPHamburg:
             A list of ParkAndRide objects.
 
         """
-        locations = await self._request(
-            "p_und_r/collections/p_und_r/items",
-            params={"limit": limit},
+        try:
+            data = await self._request(
+                "p_und_r/collections/p_und_r/items", params={"limit": limit}
+            )
+        except _ServiceUnavailableError:
+            return await self._wfs_park_and_rides(limit)
+        return [ParkAndRide.from_dict(item) for item in data["features"]]
+
+    async def _wfs_park_and_rides(self, limit: int) -> list[ParkAndRide]:
+        """Read a bounded WGS84 GeoJSON selection from the municipal WFS."""
+        data = await self._request(
+            PR_URL,
+            params={
+                **PR_QUERY,
+                "outputFormat": "application/geo+json",
+                "srsName": "EPSG:4326",
+                "count": limit,
+            },
         )
-        return [ParkAndRide.from_dict(item) for item in locations["features"]]
+        features = data.get("features")
+        if not isinstance(features, list) or len(features) > limit:
+            msg = "Invalid P+R feature collection"
+            raise UDPHamburgError(msg)
+        ids: set[str] = set()
+        for row in features:
+            _check_id(row, ids)
+        return [ParkAndRide.from_dict(item) for item in features]
 
     async def park_and_ride_collection(
         self, *, max_records: int = 10000
     ) -> Collection[ParkAndRide]:
-        """Retrieve the full P+R selection; a safety ceiling never truncates it.
+        """Restart the full P+R selection via WFS only on HTTP 503."""
+        try:
+            return await self._collection(
+                "p_und_r/collections/p_und_r/items",
+                ParkAndRide.from_dict,
+                max_records=max_records,
+            )
+        except _ServiceUnavailableError:
+            pass
 
-        Validate counts and IDs across offset pages. No source-wide transactional
-        revision is available, so this proves pagination completeness, not an
-        atomic observation of every facility at the same instant.
-        """
-        return await self._collection(
-            "p_und_r/collections/p_und_r/items",
-            ParkAndRide.from_dict,
-            max_records=max_records,
-        )
+        count = await self._request(PR_URL, params={**PR_QUERY, "resultType": "hits"})
+        if not 0 < count <= max_records:
+            msg = "Invalid P+R source count"
+            raise UDPHamburgError(msg)
+        records = await self._wfs_park_and_rides(max_records)
+        if len(records) != count:
+            msg = "Incomplete P+R collection"
+            raise UDPHamburgError(msg)
+        return Collection(records, count, 1, complete=True)
 
     async def disabled_parking_collection(
         self, *, max_records: int = 10000
@@ -178,7 +235,7 @@ class UDPHamburg:
         *,
         max_records: int,
     ) -> Collection[T]:
-        """Share bounded pagination and completeness checks across datasets."""
+        """Validate count-qualified GeoJSON pages and source IDs."""
         if type(max_records) is not int or max_records < 1:
             msg = "max_records must be positive"
             raise ValueError(msg)
@@ -206,16 +263,7 @@ class UDPHamburg:
             total = count
             pages += 1
             for feature in features:
-                identifier = feature.get("id")
-                if (
-                    isinstance(identifier, bool)
-                    or not isinstance(identifier, (str, int))
-                    or not str(identifier).strip()
-                    or str(identifier) in identifiers
-                ):
-                    msg = "Missing or duplicate source ID"
-                    raise UDPHamburgError(msg)
-                identifiers.add(str(identifier))
+                _check_id(feature, identifiers)
                 records.append(parse_record(feature))
             if len(records) == total:
                 return Collection(records, total, pages, complete=True)
@@ -281,3 +329,17 @@ class UDPHamburg:
 
         """
         await self.close()
+
+
+def _check_id(feature: dict[str, Any], seen: set[str]) -> None:
+    """Reject missing and duplicate source identifiers before parsing."""
+    identifier = feature.get("id")
+    if (
+        isinstance(identifier, bool)
+        or not isinstance(identifier, (str, int))
+        or not str(identifier).strip()
+        or str(identifier) in seen
+    ):
+        msg = "Missing or duplicate source ID"
+        raise UDPHamburgError(msg)
+    seen.add(str(identifier))
