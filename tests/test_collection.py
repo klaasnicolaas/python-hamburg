@@ -7,7 +7,8 @@ import pytest
 from aresponses import ResponsesMockServer
 
 from hamburg import Collection, DisabledParking, UDPHamburg
-from hamburg.exceptions import UDPHamburgError
+from hamburg.exceptions import UDPHamburgConnectionError, UDPHamburgError
+from hamburg.hamburg import _ServiceUnavailableError
 from hamburg.models import ParkAndRide
 
 
@@ -39,10 +40,59 @@ def page(*identifiers: object, total: int = 2) -> dict:
     }
 
 
+def api_status(aresponses: ResponsesMockServer, status: int) -> None:
+    """Respond to one P+R API call."""
+    aresponses.add(
+        "api.hamburg.de",
+        "/datasets/v1/p_und_r/collections/p_und_r/items",
+        "GET",
+        aresponses.Response(status=status),
+    )
+
+
+@pytest.mark.parametrize("method", ["park_and_rides", "park_and_ride_collection"])
+async def test_other_errors_propagate(
+    aresponses: ResponsesMockServer, hamburg_client: UDPHamburg, method: str
+) -> None:
+    """Only 503 triggers WFS."""
+    api_status(aresponses, 500)
+    with pytest.raises(UDPHamburgConnectionError):
+        await getattr(hamburg_client, method)()
+
+
+async def test_wfs_list(
+    aresponses: ResponsesMockServer, hamburg_client: UDPHamburg
+) -> None:
+    """Limited requests skip the WFS count."""
+    api_status(aresponses, 503)
+    aresponses.add(
+        "geodienste.hamburg.de",
+        "/HH_WFS_P_und_R",
+        "GET",
+        aresponses.Response(
+            status=200,
+            headers={"Content-Type": "application/geo+json"},
+            text='{"features":[]}',
+        ),
+    )
+    assert await hamburg_client.park_and_rides(limit=1) == []
+
+
+async def test_restart_after_partial_api_result(hamburg_client: UDPHamburg) -> None:
+    """Discard API pages on 503 and try the API again on the next call."""
+    responses = [page(1), _ServiceUnavailableError, 1, page("wfs"), page(3, total=1)]
+    with patch.object(UDPHamburg, "_request", AsyncMock(side_effect=responses)):
+        fallback = await hamburg_client.park_and_ride_collection()
+        recovered = await hamburg_client.park_and_ride_collection()
+    assert [row.spot_id for row in fallback.records] == ["wfs"]
+    assert [row.spot_id for row in recovered.records] == ["3"]
+
+
 async def test_wfs_collection(
     aresponses: ResponsesMockServer, hamburg_client: UDPHamburg
 ) -> None:
     """WFS GeoJSON has no count. Verify it against the separate hits response."""
+    api_status(aresponses, 503)
     for content_type, body in (
         ("application/gml+xml", '<FeatureCollection numberMatched="1"/>'),
         (
@@ -69,6 +119,7 @@ async def test_invalid_hits(
     aresponses: ResponsesMockServer, hamburg_client: UDPHamburg, count: str
 ) -> None:
     """An unverified or excessive total never permits a download."""
+    api_status(aresponses, 503)
     aresponses.add(
         "geodienste.hamburg.de",
         "/HH_WFS_P_und_R",
@@ -87,21 +138,35 @@ async def test_invalid_hits(
 async def test_invalid_wfs_features(data: dict, hamburg_client: UDPHamburg) -> None:
     """Reject truncated, excessive and ambiguous responses."""
     with (
-        patch.object(UDPHamburg, "_request", AsyncMock(side_effect=[2, data])),
+        patch.object(
+            UDPHamburg,
+            "_request",
+            AsyncMock(side_effect=[_ServiceUnavailableError, 2, data]),
+        ),
         pytest.raises(UDPHamburgError),
     ):
         await hamburg_client.park_and_ride_collection(max_records=2)
 
 
-async def test_collects_all_pages_with_original_ids() -> None:
+@pytest.mark.parametrize(
+    "method", ["park_and_ride_collection", "disabled_parking_collection"]
+)
+async def test_collects_all_pages_with_original_ids(method: str) -> None:
     """A short first page must not be treated as a complete selection."""
     async with UDPHamburg() as client:
         with patch.object(
             UDPHamburg, "_request", AsyncMock(side_effect=[page(1), page(2)])
         ) as request:
-            result = await client.disabled_parking_collection()
-    assert all(isinstance(record, DisabledParking) for record in result.records)
-    expected_uri = "behindertenstellplaetze/collections/behindertenstellplaetze/items"
+            result = await getattr(client, method)()
+    expected_type = (
+        ParkAndRide if method == "park_and_ride_collection" else DisabledParking
+    )
+    assert all(isinstance(record, expected_type) for record in result.records)
+    expected_uri = (
+        "p_und_r/collections/p_und_r/items"
+        if method == "park_and_ride_collection"
+        else "behindertenstellplaetze/collections/behindertenstellplaetze/items"
+    )
     assert request.await_args_list[0].args == (expected_uri,)
     assert isinstance(result, Collection)
     assert [record.spot_id for record in result.records] == ["1", "2"]
@@ -124,24 +189,32 @@ async def test_collects_all_pages_with_original_ids() -> None:
         [{"features": [feature()], "numberMatched": 1, "numberReturned": 0}],
     ],
 )
-async def test_rejects_invalid_or_incomplete_collections(pages: list[dict]) -> None:
+@pytest.mark.parametrize(
+    "method", ["park_and_ride_collection", "disabled_parking_collection"]
+)
+async def test_rejects_invalid_or_incomplete_collections(
+    pages: list[dict], method: str
+) -> None:
     """No duplicate, missing, changing or partial result is declared complete."""
     async with UDPHamburg() as client:
         with (
             patch.object(UDPHamburg, "_request", AsyncMock(side_effect=pages)),
             pytest.raises(UDPHamburgError),
         ):
-            await client.disabled_parking_collection()
+            await getattr(client, method)()
 
 
-async def test_ceiling_rejects_instead_of_truncating() -> None:
+@pytest.mark.parametrize(
+    "method", ["park_and_ride_collection", "disabled_parking_collection"]
+)
+async def test_ceiling_rejects_instead_of_truncating(method: str) -> None:
     """A bounded request cannot silently hide additional facilities."""
     async with UDPHamburg() as client:
         with (
             patch.object(UDPHamburg, "_request", AsyncMock(return_value=page(1))),
             pytest.raises(UDPHamburgError),
         ):
-            await client.disabled_parking_collection(max_records=1)
+            await getattr(client, method)(max_records=1)
 
 
 @pytest.mark.parametrize("ceiling", [0, -1, True])

@@ -26,7 +26,9 @@ A python package with which you can retrieve data from the Urban Data Platform o
 
 ## Complete source collections
 
-`await client.park_and_ride_collection(max_records=10000)` checks the [Hamburg WFS][park_and_ride] feature count against a single WGS84 GeoJSON download. Missing or duplicate IDs, count mismatches and results over the limit raise an error. The full WFS feature ID is preserved. IDs can change between updates.
+Both P+R methods use the Hamburg API first. Only HTTP 503 triggers the [municipal WFS][wfs] for that call. The next call tries the API again.
+
+`await client.park_and_ride_collection(max_records=10000)` verifies counts and IDs across API pages. On fallback it discards partial pages and checks a single WGS84 GeoJSON download against the WFS feature count. Treat IDs as opaque. WFS returns full feature IDs and IDs can change between updates.
 
 `await client.disabled_parking_collection(max_records=10000)` returns `Collection[DisabledParking]` for the complete disabled-parking dataset. The disabled-parking method uses the current official `behindertenstellplaetze` collection ID, also used by `disabled_parkings()`. It verifies counts and IDs across pages. Both limited list methods remain available.
 
@@ -231,7 +233,8 @@ SOFTWARE.
 [nipkaart]: https://www.nipkaart.nl
 
 [disabled_parking]: https://api.hamburg.de/datasets/v1/behindertenstellplaetze
-[park_and_ride]: https://geodienste.hamburg.de/HH_WFS_P_und_R?SERVICE=WFS&REQUEST=GetCapabilities
+[park_and_ride]: https://api.hamburg.de/datasets/v1/p_und_r
+[wfs]: https://geodienste.hamburg.de/HH_WFS_P_und_R?SERVICE=WFS&REQUEST=GetCapabilities
 [garages]: https://api.hamburg.de/datasets/v1/parkhaeuser
 
 <!-- MARKDOWN LINKS & IMAGES -->

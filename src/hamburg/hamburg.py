@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 import socket
 from dataclasses import dataclass
+from http import HTTPStatus
 from importlib import metadata
 from typing import TYPE_CHECKING, Any, Self
 
-from aiohttp import ClientError, ClientSession
+from aiohttp import ClientError, ClientResponseError, ClientSession
 from aiohttp.hdrs import METH_GET
 from defusedxml import ElementTree
 from yarl import URL
@@ -27,6 +28,10 @@ PR_QUERY = {
     "request": "GetFeature",
     "typeNames": "de.hh.up:p_und_r",
 }
+
+
+class _ServiceUnavailableError(UDPHamburgConnectionError):
+    """The service returned HTTP 503."""
 
 
 @dataclass
@@ -100,9 +105,12 @@ class UDPHamburg:
             ) from exception
         except (ClientError, socket.gaierror) as exception:
             msg = "Error occurred while communicating with Urban Data Platform API."
-            raise UDPHamburgConnectionError(
-                msg,
-            ) from exception
+            if (
+                isinstance(exception, ClientResponseError)
+                and exception.status == HTTPStatus.SERVICE_UNAVAILABLE
+            ):
+                raise _ServiceUnavailableError(msg) from exception
+            raise UDPHamburgConnectionError(msg) from exception
 
         if hits:
             try:
@@ -159,6 +167,16 @@ class UDPHamburg:
             A list of ParkAndRide objects.
 
         """
+        try:
+            data = await self._request(
+                "p_und_r/collections/p_und_r/items", params={"limit": limit}
+            )
+        except _ServiceUnavailableError:
+            return await self._wfs_park_and_rides(limit)
+        return [ParkAndRide.from_dict(item) for item in data["features"]]
+
+    async def _wfs_park_and_rides(self, limit: int) -> list[ParkAndRide]:
+        """Read a bounded WGS84 GeoJSON selection from the municipal WFS."""
         data = await self._request(
             PR_URL,
             params={
@@ -180,15 +198,21 @@ class UDPHamburg:
     async def park_and_ride_collection(
         self, *, max_records: int = 10000
     ) -> Collection[ParkAndRide]:
-        """Verify the single P+R GeoJSON response against the WFS hits count."""
-        if type(max_records) is not int or max_records < 1:
-            msg = "max_records must be positive"
-            raise ValueError(msg)
+        """Restart the full P+R selection via WFS only on HTTP 503."""
+        try:
+            return await self._collection(
+                "p_und_r/collections/p_und_r/items",
+                ParkAndRide.from_dict,
+                max_records=max_records,
+            )
+        except _ServiceUnavailableError:
+            pass
+
         count = await self._request(PR_URL, params={**PR_QUERY, "resultType": "hits"})
         if not 0 < count <= max_records:
             msg = "Invalid P+R source count"
             raise UDPHamburgError(msg)
-        records = await self.park_and_rides(limit=max_records)
+        records = await self._wfs_park_and_rides(max_records)
         if len(records) != count:
             msg = "Incomplete P+R collection"
             raise UDPHamburgError(msg)
